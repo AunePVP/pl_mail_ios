@@ -32,14 +32,14 @@ struct CalendarWriteTests {
               "maxCallsInRequest": 32, "maxObjectsInGet": 500,
               "maxObjectsInSet": 500, "collationAlgorithms": []
             },
-            "urn:plmail:params:jmap:calendars": {}
+            "urn:ietf:params:jmap:calendars": {}
           },
           "accounts": {
             "7": {
               "name": "me@example.test", "isPersonal": true, "isReadOnly": false,
               "accountCapabilities": {
                 "urn:ietf:params:jmap:mail": {},
-                "urn:plmail:params:jmap:calendars": {}
+                "urn:ietf:params:jmap:calendars": {}
               }
             }
           },
@@ -93,7 +93,7 @@ struct CalendarWriteTests {
     }
 
     /// A cached series with one occurrence, which is what an editor is opened
-    /// on.
+    /// on. In the IETF draft's shape (FORK.md 7), as the server answers.
     private func seed(_ store: CalendarStore, recurring: Bool = false) async throws {
         let calendars: [JMAPCalendar] = try decode(
             """
@@ -105,19 +105,19 @@ struct CalendarWriteTests {
 
         let series: [CalendarEvent] = try decode(
             """
-            [{"id":"41","uid":"abc@plmail","calendarId":"3","title":"Standup",
+            [{"id":"41","uid":"abc@plmail","calendarIds":{"3":true},"title":"Standup",
               "start":"2026-08-03T09:00:00","duration":"PT15M","timeZone":"Europe/Berlin",
               "showWithoutTime":false,"description":"Bring numbers",
               "locations":{"1":{"@type":"Location","name":"Kitchen"}},
-              "status":"confirmed","isRecurring":\(recurring),"sequence":0,
+              "status":"confirmed","plmail.org:isRecurring":\(recurring),"sequence":0,
               "created":"2026-07-01T08:00:00Z","updated":"2026-07-02T08:00:00Z"}]
             """)
         try await store.upsertSeries(series, accountKey: accountKey)
 
         let occurrences: [CalendarEvent] = try decode(
             """
-            [{"id":"41_2026-08-03T09:00:00","seriesId":"41","calendarId":"3",
-              "recurrenceId":"2026-08-03T09:00:00","recurrenceIdTimeZone":"Europe/Berlin",
+            [{"id":"41_2026-08-03T09:00:00","baseEventId":"41","calendarIds":{"3":true},
+              "recurrenceId":"2026-08-03T09:00:00",
               "start":"2026-08-03T09:00:00","duration":"PT15M","timeZone":"Europe/Berlin",
               "showWithoutTime":false,"title":"Standup","status":"confirmed"}]
             """)
@@ -162,8 +162,8 @@ struct CalendarWriteTests {
             answering: response(
                 """
                 {"accountId":"7","oldState":"fixed","newState":"fixed",
-                 "created":{"new1":{"id":"97","uid":"new@plmail","calendarId":"3",
-                                    "isRecurring":false,"sequence":0}},
+                 "created":{"new1":{"id":"97","uid":"new@plmail","calendarIds":{"3":true},
+                                    "plmail.org:isRecurring":false,"sequence":0}},
                  "notCreated":{},"updated":{},"notUpdated":{},
                  "destroyed":[],"notDestroyed":{}}
                 """))
@@ -460,6 +460,11 @@ struct CalendarWriteTests {
 
         #expect(patch["title"] as? String == "Standup (moved)")
         #expect(patch["start"] as? String == "2026-08-04T11:00:00")
+        // FORK (FORK.md 7): the calendar travels as the draft's `calendarIds`
+        // map; the vendor shape's `calendarId` is refused by name.
+        #expect(patch["calendarIds"] as? [String: Bool] == ["3": true])
+        #expect(patch.keys.contains("calendarId") == false)
+        #expect(patch.keys.contains("recurrenceRule") == false)
         #expect(patch.keys.contains("recurrenceRules") == false)
         #expect(patch.keys.contains("uid") == false)
         #expect(patch.keys.contains("timeZone") == false)
@@ -488,6 +493,43 @@ struct CalendarWriteTests {
 
         #expect(text.contains(#""destroy":["41"]"#))
         #expect(text.contains("ifInState") == false)
+    }
+
+    /// FORK (FORK.md 7): a server from v0.5.0 knows calendars under the IETF
+    /// draft's URN only, and refuses a request naming the vendor one whole.
+    @Test("a write declares the IETF calendars URN and sends the draft's create shape")
+    func createRequestShape() async throws {
+        let transport = transport(
+            answering: response(
+                """
+                {"accountId":"7","newState":"fixed",
+                 "created":{"new1":{"id":"97","calendarIds":{"3":true}}},
+                 "notCreated":{},"updated":{},"notUpdated":{},
+                 "destroyed":[],"notDestroyed":{}}
+                """))
+        let writer = CalendarWriter(client: try client(transport), store: store())
+
+        let outcome = await writer.create(
+            try draft, accountID: account, accountKey: accountKey)
+
+        #expect(outcome == .saved(CalendarEventID("97")))
+
+        let body = try #require(transport.recorded.last?.body)
+        let json = try #require(
+            try JSONSerialization.jsonObject(with: body) as? [String: Any])
+
+        #expect(
+            json["using"] as? [String]
+                == ["urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:core"])
+
+        let calls = try #require(json["methodCalls"] as? [[Any]])
+        let arguments = try #require(calls.first?.dropFirst().first as? [String: Any])
+        let create = try #require(arguments["create"] as? [String: Any])
+        let event = try #require(create["new1"] as? [String: Any])
+
+        #expect(arguments["accountId"] as? String == "7")
+        #expect(event["calendarIds"] as? [String: Bool] == ["3": true])
+        #expect(event.keys.contains("calendarId") == false)
     }
 }
 

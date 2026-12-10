@@ -13,12 +13,16 @@ struct CalendarDecodingTests {
 
     // MARK: - Session
 
-    /// The client rule for finding the calendar account is "the single account
+    /// The client rule for finding the calendar accounts is "every account
     /// whose `accountCapabilities` carry the calendars URN". `primaryAccounts`
-    /// may well carry it too, but `accountCapabilities` is what the methods
-    /// themselves check against, so it is the reading that cannot disagree with
-    /// them.
-    @Test("exactly one account advertises calendars, and it is not every account")
+    /// names one of them, the one a new event goes to, but
+    /// `accountCapabilities` is what the methods themselves answer for.
+    ///
+    /// FORK (FORK.md 7): the fixture is a Session as server v0.5.0 publishes
+    /// it — each calendar under the account it belongs to, and a `local`
+    /// account that holds no mail. It was one account carrying every calendar
+    /// under the vendor URN.
+    @Test("every account that holds a calendar advertises calendars, the mail-less one too")
     func calendarAccountDiscovery() throws {
         let session: [String: JSONValue] = try Fixture.decode("session-calendars")
         let accounts = try #require(session["accounts"]?.objectValue)
@@ -28,8 +32,14 @@ struct CalendarDecodingTests {
                 .objectValue?[Capability.calendars.rawValue] != nil
         }
 
-        #expect(accounts.count == 2)
-        #expect(calendarAccounts.keys.sorted() == ["1"])
+        #expect(accounts.count == 3)
+        #expect(calendarAccounts.keys.sorted() == ["1", "2", "local"])
+        // Nothing is published under the vendor URN any more.
+        #expect(
+            accounts.values.contains { account in
+                account.objectValue?["accountCapabilities"]?
+                    .objectValue?["urn:plmail:params:jmap:calendars"] != nil
+            } == false)
 
         // The top-level capability is an empty object: its *presence* is the
         // "this instance has calendars" signal, so a client testing its
@@ -38,25 +48,35 @@ struct CalendarDecodingTests {
             session["capabilities"]?.objectValue?[Capability.calendars.rawValue] == .object([:]))
     }
 
-    /// Three numbers a client would otherwise learn the hard way. `maxEventsInGet`
-    /// is a *fifth* of core's `maxObjectsInGet`, and `materialisedHorizon` is a
-    /// pair of opaque PHP relative-date expressions to display and never parse.
-    @Test("the account capability publishes the get ceiling and the horizon")
+    /// What the draft's account capability says, and what it no longer does.
+    /// `materialisedHorizon` is a pair of opaque PHP relative-date expressions
+    /// to display and never parse. The vendor object's `maxEventsInGet` is not
+    /// published under the IETF URN, where the get ceiling is core's 500 — so
+    /// a pager keeps to ``CalendarEventGet/maxEventsInGet``, which is under it.
+    @Test("the account capability publishes one calendar per event and the horizon")
     func calendarAccountCapability() throws {
         let session: [String: JSONValue] = try Fixture.decode("session-calendars")
         let capability = try #require(
-            session["accounts"]?.objectValue?["1"]?
+            session["accounts"]?.objectValue?["local"]?
                 .objectValue?["accountCapabilities"]?
                 .objectValue?[Capability.calendars.rawValue]?.objectValue
         )
 
-        #expect(capability["maxEventsInGet"] == .int(CalendarEventGet.maxEventsInGet))
-        #expect(capability["maxEventsInGet"] == .int(100))
-        #expect(capability["maxEventsInSet"] == .int(500))
+        #expect(capability["maxCalendarsPerEvent"] == .int(1))
+        #expect(capability["maxEventsInGet"] == nil)
         #expect(capability["mayCreateCalendar"] == .bool(false))
         #expect(
             capability["materialisedHorizon"]
                 == .object(["past": .string("-1 year"), "future": .string("+2 years")]))
+
+        let typed = try Fixture.decode("session-calendars", as: Session.self)
+        let local = try #require(typed.accounts[AccountID("local")]?.accountCapabilities.calendars)
+
+        #expect(local.maxEventsInGet == nil)
+        #expect(local.mayCreateCalendar == false)
+        #expect(local.materialisedHorizon?.past == "-1 year")
+        #expect(local.materialisedHorizon?.future == "+2 years")
+        #expect(CalendarEventGet.maxEventsInGet <= typed.capabilities.core.maxObjectsInGet)
     }
 
     /// The Session object itself still decodes with calendars advertised — a
@@ -67,8 +87,87 @@ struct CalendarDecodingTests {
         let session = try Fixture.decode("session-calendars", as: Session.self)
 
         #expect(session.username == "e2e@plmail.test")
-        #expect(session.accounts.count == 2)
+        #expect(session.accounts.count == 3)
         #expect(session.primaryMailAccountID == AccountID("1"))
+        #expect(session.capabilities.calendars != nil)
+    }
+
+    /// FORK (FORK.md 7): since server v0.5.0 each calendar is in the account
+    /// it belongs to and a method answers for that account alone, so the
+    /// client reads every account that lists the capability. The nominated
+    /// one is where a new event goes when nobody chose.
+    @Test("calendars are read from every account that lists them")
+    func everyCalendarAccountIsRead() throws {
+        let session = try Fixture.decode("session-calendars", as: Session.self)
+
+        #expect(
+            session.calendarAccountIDs
+                == [AccountID("1"), AccountID("2"), AccountID("local")])
+        #expect(session.calendarAccountID == AccountID("local"))
+    }
+
+    /// FORK (FORK.md 7): `local` — and each CalDAV or CardDAV connection —
+    /// is a JMAP account with no mailbox. Listed as a mail account it would
+    /// be a row in the sidebar whose every mail call answers
+    /// `accountNotFound`.
+    @Test("an account without the mail capability is not a mail account")
+    func mailLessAccountsAreNotMailAccounts() throws {
+        let session = try Fixture.decode("session-calendars", as: Session.self)
+
+        #expect(session.accounts[AccountID("local")]?.accountCapabilities.mail == nil)
+        #expect(session.orderedAccounts.map(\.id) == [AccountID("1"), AccountID("2")])
+    }
+
+    /// A server before v0.5.0 answers the IETF URN from one account, the one
+    /// that holds every calendar — and that is then the only one read.
+    @Test("a server with one calendar account is read from that account alone")
+    func oneCalendarAccount() throws {
+        let session = try JSONDecoder().decode(
+            Session.self,
+            from: Data(
+                """
+                {
+                  "capabilities": {
+                    "urn:ietf:params:jmap:core": {
+                      "maxSizeUpload": 1, "maxConcurrentUpload": 1,
+                      "maxSizeRequestObject": 1, "maxConcurrentRequests": 1,
+                      "maxCallsInRequest": 32, "maxObjectsInGet": 500,
+                      "maxObjectsInSet": 500, "collationAlgorithms": []
+                    },
+                    "urn:plmail:params:jmap:calendars": {},
+                    "urn:ietf:params:jmap:calendars": {}
+                  },
+                  "accounts": {
+                    "7": {
+                      "name": "me@example.test", "isPersonal": true, "isReadOnly": false,
+                      "accountCapabilities": {
+                        "urn:ietf:params:jmap:mail": {},
+                        "urn:plmail:params:jmap:calendars": { "maxEventsInGet": 100 },
+                        "urn:ietf:params:jmap:calendars": { "maxCalendarsPerEvent": 1 }
+                      }
+                    },
+                    "8": {
+                      "name": "other@example.test", "isPersonal": true, "isReadOnly": false,
+                      "accountCapabilities": { "urn:ietf:params:jmap:mail": {} }
+                    }
+                  },
+                  "primaryAccounts": {
+                    "urn:ietf:params:jmap:mail": "7",
+                    "urn:plmail:params:jmap:calendars": "7",
+                    "urn:ietf:params:jmap:calendars": "7"
+                  },
+                  "username": "me@example.test",
+                  "apiUrl": "https://nas.local/jmap/api",
+                  "downloadUrl": "https://nas.local/d/{accountId}/{blobId}/{name}",
+                  "uploadUrl": "https://nas.local/u/{accountId}",
+                  "eventSourceUrl": "https://nas.local/es",
+                  "state": "1"
+                }
+                """.utf8))
+
+        #expect(session.calendarAccountIDs == [AccountID("7")])
+        #expect(session.calendarAccountID == AccountID("7"))
+        #expect(session.orderedAccounts.count == 2)
     }
 
     // MARK: - Calendar/get
@@ -101,6 +200,32 @@ struct CalendarDecodingTests {
         #expect(personal.myRights?.mayDelete == false)
 
         #expect(result.list[1].role == .account)
+    }
+
+    /// FORK (FORK.md 7): under the IETF URN the server publishes the draft's
+    /// rights beside plMail's and marks each calendar subscribed. plMail's own
+    /// rights are still there and still the ones read.
+    @Test("the draft's rights sit beside plMail's own, which are the ones read")
+    func calendarGetCarriesTheDraftsRights() throws {
+        let envelope: [String: JSONValue] = try Fixture.decode("calendar-get")
+
+        guard case .array(let responses)? = envelope["methodResponses"],
+            case .array(let call)? = responses.first,
+            call.count > 1,
+            case .array(let list)? = call[1].objectValue?["list"],
+            let first = list.first?.objectValue
+        else {
+            Issue.record("calendar-get.json is not a Calendar/get response")
+            return
+        }
+
+        let rights = try #require(first["myRights"]?.objectValue)
+
+        #expect(rights["mayWriteAll"] == .bool(true))
+        #expect(rights["mayReadFreeBusy"] == .bool(true))
+        #expect(rights["mayAddItems"] == .bool(true))
+        #expect(first["isSubscribed"] == .bool(true))
+        #expect(try calendars(from: "calendar-get").list.allSatisfy(\.isWritable))
     }
 
     /// The default is read off `isDefault`, not off `role == "default"`: the
@@ -156,6 +281,7 @@ struct CalendarDecodingTests {
         #expect(standup.id == CalendarEventID("10867"))
         #expect(standup.uid == "df7a06897f850359167280505e68e0ef@plmail")
         #expect(standup.type == "Event")
+        // Read down from the draft's `calendarIds` map, `{"10542": true}`.
         #expect(standup.calendarID == CalendarID("10542"))
         #expect(standup.title == "Team-Standup")
         #expect(standup.duration == "PT15M")
@@ -163,10 +289,11 @@ struct CalendarDecodingTests {
         #expect(standup.status == .confirmed)
         #expect(standup.privacy == .public)
         #expect(standup.sequence == 0)
-        #expect(standup.source == .manual)
 
-        // kind is null, which is the server's own isExtracted() test: a person
-        // made this one.
+        // FORK (FORK.md 7): the draft's shape carries neither `kind` nor
+        // `source`, so nothing here can tell an extracted event from a typed
+        // one until the server publishes them again.
+        #expect(standup.source == nil)
         #expect(standup.kind == nil)
         #expect(standup.isExtracted == false)
 
@@ -176,9 +303,9 @@ struct CalendarDecodingTests {
         #expect(standup.created?.date == UTCDate.parse("2026-08-05T21:10:21Z"))
         #expect(standup.created == standup.updated)
 
-        let rule = try #require(standup.recurrenceRules?.first)
+        // One `recurrenceRule` object, not RFC 8984's list.
+        let rule = try #require(standup.recurrenceRule)
 
-        #expect(standup.recurrenceRules?.count == 1)
         #expect(rule.frequency == "weekly")
         // Lower case, not the upper-case iCalendar spelling.
         #expect(rule.byDay?.map(\.day) == ["mo", "we", "fr"])
@@ -187,17 +314,58 @@ struct CalendarDecodingTests {
     /// `isRecurring` is derived server-side and is a different claim from
     /// "carries a rule". Reading the rule instead is wrong exactly on the
     /// imported events a user is most likely to notice.
-    @Test("isRecurring is read, never inferred from recurrenceRules")
+    ///
+    /// It travels as `plmail.org:isRecurring`: the draft has no word for it,
+    /// so it is a vendor property (FORK.md 7).
+    @Test("isRecurring is read from plmail.org:isRecurring, never inferred from the rule")
     func isRecurringIsDerived() throws {
         let list = try events(from: "event-query-get")
 
         #expect(list[0].isRecurring == true)
-        #expect(list[0].recurrenceRules?.isEmpty == false)
+        #expect(list[0].recurrenceRule != nil)
 
         // The dentist has no rule and does not recur — the two agree here, and
         // this pins that the client reads the published flag either way.
         #expect(list[1].isRecurring == false)
-        #expect(list[1].recurrenceRules == nil)
+        #expect(list[1].recurrenceRule == nil)
+    }
+
+    /// FORK (FORK.md 7): the shape the vendor URN answered in is not read any
+    /// more. An object in it decodes — every property is optional — and comes
+    /// out with no calendar, no rule and no series, which is what tells a
+    /// regression to the old names from a working build.
+    @Test("the vendor shape's names are not read")
+    func vendorShapeIsNotRead() throws {
+        let event = try JSONDecoder().decode(
+            CalendarEvent.self,
+            from: Data(
+                """
+                {"id":"42_1","calendarId":"3","seriesId":"42","isRecurring":true,
+                 "recurrenceRules":[{"@type":"RecurrenceRule","frequency":"daily"}]}
+                """.utf8))
+
+        #expect(event.calendarID == nil)
+        #expect(event.seriesID == nil)
+        #expect(event.isRecurring == nil)
+        #expect(event.recurrenceRule == nil)
+    }
+
+    /// The server writes an event that has no calendar as an empty PHP array,
+    /// which is `[]` on the wire and not `{}`. One such event must not fail
+    /// the whole `CalendarEvent/get` it arrives in.
+    @Test("a calendarIds that is an empty list decodes as no calendar")
+    func emptyCalendarIDs() throws {
+        let events = try JSONDecoder().decode(
+            [CalendarEvent].self,
+            from: Data(
+                """
+                [{"id":"1","calendarIds":[]},
+                 {"id":"2","calendarIds":{}},
+                 {"id":"3","calendarIds":{"9":false,"7":true}},
+                 {"id":"4","calendarIds":{"8":true}}]
+                """.utf8))
+
+        #expect(events.map(\.calendarID) == [nil, nil, CalendarID("7"), CalendarID("8")])
     }
 
     @Test("an all-day event carries showWithoutTime and no zone at all")
@@ -251,12 +419,12 @@ struct CalendarDecodingTests {
         #expect(query.ids[2].rawValue.contains("_") == false)
     }
 
-    /// The named guarantee: an occurrence's parent is read from `seriesId` and
-    /// **never** by splitting the id. The separator is plMail's own choice, the
-    /// timestamp is the original start rather than the moved one, and a client
-    /// that reassembled its own would be expanding recurrence rules by hand
-    /// through the back door.
-    @Test("an occurrence's parent is read from seriesId, never parsed out of the id")
+    /// The named guarantee: an occurrence's parent is read from the draft's
+    /// `baseEventId` and **never** by splitting the id. The separator is
+    /// plMail's own choice, the timestamp is the original start rather than the
+    /// moved one, and a client that reassembled its own would be expanding
+    /// recurrence rules by hand through the back door.
+    @Test("an occurrence's parent is read from baseEventId, never parsed out of the id")
     func occurrenceParentComesFromSeriesID() throws {
         let list = try events(from: "event-query-get-expanded")
         let occurrences = list.filter(\.isOccurrence)
@@ -293,10 +461,9 @@ struct CalendarDecodingTests {
         #expect(moved.recurrenceID == LocalDateTime(rawValue: "2026-08-07T10:00:00"))
         #expect(moved.start != moved.recurrenceID)
 
-        // The zone the recurrenceId is read in — UTC for a floating series,
-        // which is why it is published separately rather than assumed to be
-        // the event's own.
-        #expect(moved.recurrenceIDTimeZone == "Europe/Berlin")
+        // FORK (FORK.md 7): the zone the recurrenceId is read in is not
+        // published in the draft's shape.
+        #expect(moved.recurrenceIDTimeZone == nil)
 
         // An unmoved instance has the two agreeing, which is what makes the
         // moved case easy to miss without a test.
@@ -314,7 +481,7 @@ struct CalendarDecodingTests {
         let occurrence = try #require(
             try events(from: "event-query-get-expanded").first { $0.isOccurrence })
 
-        #expect(occurrence.recurrenceRules == nil)
+        #expect(occurrence.recurrenceRule == nil)
         #expect(occurrence.recurrenceOverrides == nil)
         // isRecurring is still true: it describes the series this came from.
         #expect(occurrence.isRecurring == true)
@@ -444,8 +611,8 @@ struct CalendarDecodingTests {
 
     /// **Not `notFound`.** This server minted the occurrence id, and a client
     /// told "no such event" would go looking for a bug in its own id handling
-    /// rather than at `seriesId`.
-    @Test("an occurrence id in an update is refused by name, pointing at seriesId")
+    /// rather than at `baseEventId`.
+    @Test("an occurrence id in an update is refused by name, pointing at baseEventId")
     func occurrenceIDInUpdateIsRefusedByName() throws {
         let results = try results(from: "event-query-get-expanded")
         let set = try results.result(
@@ -454,7 +621,7 @@ struct CalendarDecodingTests {
 
         #expect(error.type == .invalidArguments)
         #expect(error.type != .notFound)
-        #expect(error.description?.contains("seriesId") == true)
+        #expect(error.description?.contains("baseEventId") == true)
         #expect(error.description?.contains("recurrenceOverrides") == true)
     }
 

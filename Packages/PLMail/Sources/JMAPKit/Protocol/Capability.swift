@@ -37,14 +37,16 @@ public enum Capability: String, Codable, CaseIterable, Sendable {
     /// entitlements stopped gating push. The registration method declares
     /// ``core`` and this URN exists only to be looked for in the Session.
     case apns = "urn:plmail:params:jmap:apns"
-    /// plMail's calendar extension.
+    /// JMAP for Calendars, under the IETF draft's URN and in the draft's shape.
     ///
-    /// Deliberately **not** `urn:ietf:params:jmap:calendars`: JMAP for
-    /// Calendars is an unratified draft whose objects have been renamed
-    /// between revisions, so the IETF URN would promise a contract that can
-    /// change underneath a shipped client. This one is in the server's
+    /// FORK (FORK.md 7): this was plMail's vendor
+    /// `urn:plmail:params:jmap:calendars`, kept back from the IETF name while
+    /// the draft moved. The server dropped the vendor URN in v0.5.0
+    /// (pl_mail#879) and answers under this one only, so a request naming the
+    /// old one is refused whole with `unknownCapability`. A server from v0.4
+    /// already answers this URN in the same shape. In the server's
     /// `Capability::SUPPORTED`, so unlike ``apns`` it really is declarable.
-    case calendars = "urn:plmail:params:jmap:calendars"
+    case calendars = "urn:ietf:params:jmap:calendars"
     /// plMail's appearance extension — `Appearance/get` and `Appearance/set`.
     ///
     /// **Declarable**, unlike ``push`` and ``apns``: it is in the server's own

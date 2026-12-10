@@ -23,14 +23,14 @@ public actor CalendarStore {
     /// The occurrence properties this client asks for.
     ///
     /// `CalendarEventGet.occurrenceProperties` is the wire's own economical
-    /// list and it omits `calendarId` — which the duplicate collapse cannot do
+    /// list and it omits `calendarIds` — which the duplicate collapse cannot do
     /// without, since "two rows on one calendar are two meetings" is one of the
     /// facts a merge is decided on. Deriving it from the series instead would
     /// work only while the collapsed query is guaranteed to carry every series
     /// the expanded one names, which is a guarantee about two separate queries
     /// that nothing enforces.
     public static let occurrenceProperties =
-        CalendarEventGet.occurrenceProperties + ["calendarId"]
+        CalendarEventGet.occurrenceProperties + ["calendarIds"]
 
     // MARK: - Calendars
 
@@ -89,13 +89,55 @@ public actor CalendarStore {
             modelContext.delete(stale)
         }
 
+        try dropEvents(notIn: Set(calendars.map(\.id.rawValue)), accountKey: accountKey)
         try modelContext.save()
 
         return try self.calendars(accountKey: accountKey)
     }
 
+    /// Drops the series and occurrences this account holds for a calendar it
+    /// no longer has.
+    ///
+    /// FORK (FORK.md 7): an event is in the account of its calendar, so once
+    /// `Calendar/get` no longer lists the calendar here, its events are not
+    /// this account's either. That is every row of a device that last
+    /// refreshed against a server before v0.5.0, where one account held every
+    /// calendar: the same events now arrive under the account that owns them,
+    /// and the old rows would otherwise be drawn beside them, in any window
+    /// not refreshed since. A row with no calendar id is left alone — the
+    /// answer says nothing about it.
+    private func dropEvents(notIn calendarIDs: Set<String>, accountKey: String) throws {
+        for row in try modelContext.fetch(
+            FetchDescriptor<StoredCalendarOccurrence>(
+                predicate: #Predicate { $0.accountKey == accountKey }))
+        {
+            if let id = row.calendarID, calendarIDs.contains(id) == false {
+                modelContext.delete(row)
+            }
+        }
+
+        for row in try modelContext.fetch(
+            FetchDescriptor<StoredCalendarEvent>(
+                predicate: #Predicate { $0.accountKey == accountKey }))
+        {
+            if let id = row.calendarID, calendarIDs.contains(id) == false {
+                modelContext.delete(row)
+            }
+        }
+    }
+
     public func calendars(accountKey: String) throws -> [CalendarSnapshot] {
-        try allCalendars(accountKey: accountKey)
+        try calendars(accountKeys: [accountKey])
+    }
+
+    /// The calendars of several accounts as one list, in sidebar order.
+    ///
+    /// FORK (FORK.md 7): since server v0.5.0 a user's calendars are spread
+    /// over the accounts they belong to. The sidebar order is one order
+    /// across all of them, so it is sorted after the merge.
+    public func calendars(accountKeys: [String]) throws -> [CalendarSnapshot] {
+        try accountKeys
+            .flatMap { try allCalendars(accountKey: $0) }
             .sorted { ($0.sortOrder, $0.name) < ($1.sortOrder, $1.name) }
             .map(snapshot(of:))
     }
@@ -115,14 +157,14 @@ public actor CalendarStore {
     /// calendar colours, no calendar names and an empty sidebar. Seen on a
     /// 13-inch iPad against an unreachable host.
     ///
-    /// Nil when nothing has ever been cached, which is the one case where
+    /// Empty when nothing has ever been cached, which is the one case where
     /// answering "no calendars" is true.
-    public func storedAccountKey() throws -> String? {
-        var descriptor = FetchDescriptor<StoredCalendar>(
-            sortBy: [SortDescriptor(\.accountKey)])
-        descriptor.fetchLimit = 1
-
-        return try modelContext.fetch(descriptor).first?.accountKey
+    ///
+    /// FORK (FORK.md 7): every key rather than the first, since calendars are
+    /// filed under each account that owns one.
+    public func storedAccountKeys() throws -> [String] {
+        Set(try modelContext.fetch(FetchDescriptor<StoredCalendar>()).map(\.accountKey))
+            .sorted()
     }
 
     public func calendarCount() throws -> Int {
@@ -351,6 +393,23 @@ public actor CalendarStore {
             .map(snapshot(of:))
     }
 
+    /// The same, across several accounts. No keys at all means any account,
+    /// as a nil key does above.
+    ///
+    /// FORK (FORK.md 7): what a view draws since calendars are spread over
+    /// accounts.
+    public func occurrences(
+        in window: CalendarWindow, accountKeys: [String]
+    ) throws -> [CalendarOccurrenceSnapshot] {
+        let all = try occurrences(in: window)
+
+        guard accountKeys.isEmpty == false else { return all }
+
+        let keys = Set(accountKeys)
+
+        return all.filter { keys.contains($0.accountKey) }
+    }
+
     /// Every cached occurrence for an account, newest window and oldest alike.
     ///
     /// For ``CalendarSpotlightIndex`` and for nothing else. A view asks for a
@@ -370,6 +429,13 @@ public actor CalendarStore {
         descriptor.fetchLimit = limit
 
         return try modelContext.fetch(descriptor).map(snapshot(of:))
+    }
+
+    /// Every cached occurrence of several accounts (FORK.md 7), `limit` each.
+    public func allOccurrences(
+        accountKeys: [String], limit: Int = 5000
+    ) throws -> [CalendarOccurrenceSnapshot] {
+        try accountKeys.flatMap { try allOccurrences(accountKey: $0, limit: limit) }
     }
 
     /// One occurrence by its synthetic id, or nil when the cache no longer
@@ -551,6 +617,24 @@ public actor CalendarStore {
             } ?? nil
 
         return name.flatMap(TimeZone.init(identifier:)) ?? .gmt
+    }
+
+    /// Drops the calendar rows of every account of `server` that is not in
+    /// `accountKeys`, and says how many accounts that was.
+    ///
+    /// FORK (FORK.md 7): called with the accounts the Session lists calendars
+    /// for. An account that stopped holding any is never refreshed again, so
+    /// nothing else would take its rows out.
+    @discardableResult
+    public func deleteCalendarData(server: String, keeping accountKeys: [String]) throws -> Int {
+        let prefix = server + "/"
+        let stale = try storedAccountKeys().filter {
+            $0.hasPrefix(prefix) && accountKeys.contains($0) == false
+        }
+
+        for accountKey in stale { try deleteCalendarData(accountKey: accountKey) }
+
+        return stale.count
     }
 
     /// Drops every calendar row for an account. Used when the server stops

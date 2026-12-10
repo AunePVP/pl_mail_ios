@@ -28,8 +28,17 @@ public final class CalendarAvailability {
     /// What the Session said, for diagnostics. Nil until a session was read.
     public private(set) var sessionPublishesCalendars: Bool?
 
-    /// The account calendar methods are addressed to, once known.
+    /// The account a new event goes to when nobody chose a calendar, once
+    /// known. FORK (FORK.md 7): not the only calendar account any more — see
+    /// ``accountIDs``.
     public private(set) var accountID: AccountID?
+
+    /// Every account that answers calendar methods, once known.
+    ///
+    /// FORK (FORK.md 7): since server v0.5.0 each calendar is in the account it
+    /// belongs to, so there are several, and each is read and written under
+    /// its own id.
+    public private(set) var accountIDs: [AccountID] = []
 
     /// The server's own horizon strings. **Opaque PHP relative-date
     /// expressions** — quote them in diagnostics, never parse them.
@@ -59,12 +68,20 @@ public final class CalendarAvailability {
         if let session {
             sessionPublishesCalendars = session.capabilities.calendars != nil
             accountID = session.calendarAccountID
+            accountIDs = session.calendarAccountIDs
 
-            if let accountID,
-                let capabilities = session.accounts[accountID]?.accountCapabilities.calendars
-            {
-                horizon = capabilities.materialisedHorizon
-                maxEventsInGet = capabilities.maxEventsInGet ?? CalendarEventGet.maxEventsInGet
+            // FORK (FORK.md 7): across every calendar account. The horizon is
+            // the server's and the same on each; the get ceiling is the
+            // smallest any of them names, so one pager fits them all.
+            let published = accountIDs.compactMap {
+                session.accounts[$0]?.accountCapabilities.calendars
+            }
+
+            if published.isEmpty == false {
+                horizon = published.compactMap(\.materialisedHorizon).first
+                maxEventsInGet =
+                    published.compactMap(\.maxEventsInGet).min()
+                    ?? CalendarEventGet.maxEventsInGet
             }
         }
 
@@ -85,6 +102,7 @@ public final class CalendarAvailability {
     public func forgetSession() {
         sessionPublishesCalendars = nil
         accountID = nil
+        accountIDs = []
         horizon = nil
     }
 }
