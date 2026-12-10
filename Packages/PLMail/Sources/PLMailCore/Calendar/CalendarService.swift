@@ -94,25 +94,42 @@ public final class CalendarService {
         self.today = today
     }
 
-    /// The store key calendar rows are filed under. Calendars are user-scoped
-    /// server-side, so this records *which* account answered rather than
-    /// partitioning anything.
+    /// The store keys calendar rows are filed under, one per calendar account.
     ///
-    /// Falls back to ``cachedAccountKey`` because the session is what names the
-    /// account and a launch with no network has no session. Without the
+    /// FORK (FORK.md 7): several, since server v0.5.0 publishes each calendar
+    /// under the account it belongs to. A row is filed under the account that
+    /// answered for it, which is also the account a write to it is addressed
+    /// to.
+    ///
+    /// Falls back to ``cachedAccountKeys`` because the session is what names
+    /// the accounts and a launch with no network has no session. Without the
     /// fallback an offline calendar drew its events with **no colours, no
-    /// calendar names and an empty sidebar** — the occurrence query treats a
-    /// nil key as "any account" and the calendar query does not.
-    private var accountKey: String? {
-        availability.accountID.map { StoreKey.account(server: serverID, account: $0) }
-            ?? cachedAccountKey
+    /// calendar names and an empty sidebar** — the occurrence query treats no
+    /// key as "any account" and the calendar query does not.
+    private var accountKeys: [String] {
+        let live = availability.accountIDs.map {
+            StoreKey.account(server: serverID, account: $0)
+        }
+
+        return live.isEmpty ? cachedAccountKeys : live
     }
 
-    /// What the cache says the key is, read once and kept.
+    /// What the cache says the keys are, read once and kept.
     ///
     /// `@ObservationIgnored` because nothing draws it: it is an identifier, and
     /// every value derived from it is already published.
-    @ObservationIgnored private var cachedAccountKey: String?
+    @ObservationIgnored private var cachedAccountKeys: [String] = []
+
+    /// The account a store key belongs to, or nil without a session.
+    ///
+    /// Looked up among the accounts the Session listed rather than cut out of
+    /// the key: a write needs a session anyway, and an account the server no
+    /// longer lists is not one to address.
+    private func account(forKey accountKey: String) -> AccountID? {
+        availability.accountIDs.first {
+            StoreKey.account(server: serverID, account: $0) == accountKey
+        }
+    }
 
     // MARK: - Showing a window
 
@@ -131,19 +148,22 @@ public final class CalendarService {
     /// Called after a write, and on returning to the screen.
     public func loadFromCache(_ window: CalendarWindow) async {
         do {
-            if availability.accountID == nil, cachedAccountKey == nil {
-                cachedAccountKey = try await store.storedAccountKey()
+            if availability.accountIDs.isEmpty, cachedAccountKeys.isEmpty {
+                cachedAccountKeys = try await store.storedAccountKeys()
             }
 
-            let occurrences = try await store.occurrences(in: window, accountKey: accountKey)
-            let calendars = try await store.calendars(accountKey: accountKey ?? "")
+            let keys = accountKeys
+            let occurrences = try await store.occurrences(in: window, accountKeys: keys)
+            let calendars = try await store.calendars(accountKeys: keys)
             var series: [CalendarEventID: CalendarEventSnapshot] = [:]
 
-            for id in Set(occurrences.map(\.seriesID)) {
-                if let key = accountKey,
-                    let snapshot = try await store.series(id: id, accountKey: key)
+            // Each series is read from the account its occurrence was filed
+            // under (FORK.md 7).
+            for occurrence in occurrences where series[occurrence.seriesID] == nil {
+                if let snapshot = try await store.series(
+                    id: occurrence.seriesID, accountKey: occurrence.accountKey)
                 {
-                    series[id] = snapshot
+                    series[occurrence.seriesID] = snapshot
                 }
             }
 
@@ -180,9 +200,19 @@ public final class CalendarService {
     /// drag every other occurrence onto the week the user happened to be
     /// looking at.
     public func series(_ id: CalendarEventID) async -> CalendarEventSnapshot? {
-        guard let accountKey else { return nil }
+        // The account the visible window found it in first, then the others
+        // (FORK.md 7): an event id is the server's row id, one space across
+        // every account.
+        let known = seriesByID[id]?.accountKey
+        let keys = (known.map { [$0] } ?? []) + accountKeys.filter { $0 != known }
 
-        return try? await store.series(id: id, accountKey: accountKey)
+        for accountKey in keys {
+            if let snapshot = try? await store.series(id: id, accountKey: accountKey) {
+                return snapshot
+            }
+        }
+
+        return nil
     }
 
     /// Hides or shows a calendar **on this device only**.
@@ -224,7 +254,11 @@ public final class CalendarService {
     /// series' occurrences land is a question only the server can answer, and
     /// expanding a rule on the device is the one thing this client may not do.
     public func create(_ draft: EventDraft) async -> CalendarWriteOutcome {
-        await perform { writer, accountID, accountKey in
+        // Addressed to the account the chosen calendar is in (FORK.md 7): a
+        // create naming a calendar of another account is refused.
+        let owner = calendar(draft.calendarID)?.accountKey
+
+        return await perform(in: owner) { writer, accountID, accountKey in
             await writer.create(draft, accountID: accountID, accountKey: accountKey)
         }
     }
@@ -235,14 +269,21 @@ public final class CalendarService {
         _ id: CalendarEventID,
         to draft: EventDraft
     ) async -> CalendarWriteOutcome {
-        await perform { writer, accountID, accountKey in
+        // Addressed to the account the event is in **now** (FORK.md 7), also
+        // when the draft moves it to a calendar of another account: the server
+        // carries that move, and the refresh afterwards finds the event there.
+        let owner = await series(id)?.accountKey
+
+        return await perform(in: owner) { writer, accountID, accountKey in
             await writer.update(id, to: draft, accountID: accountID, accountKey: accountKey)
         }
     }
 
     /// Deletes a **series**, whole and unrecoverably.
     public func delete(_ id: CalendarEventID) async -> CalendarWriteOutcome {
-        await perform { writer, accountID, accountKey in
+        let owner = await series(id)?.accountKey
+
+        return await perform(in: owner) { writer, accountID, accountKey in
             await writer.delete(id, accountID: accountID, accountKey: accountKey)
         }
     }
@@ -251,10 +292,14 @@ public final class CalendarService {
     /// with the cache afterwards — **on both outcomes**, because a rollback has
     /// already happened by the time a refusal arrives and the screen is still
     /// drawing the optimistic version.
+    ///
+    /// FORK (FORK.md 7): the account is the one the calendar or the event is
+    /// in, handed in by its store key, no longer the one calendar account.
     private func perform(
+        in accountKey: String?,
         _ body: (CalendarWriter, AccountID, String) async -> CalendarWriteOutcome
     ) async -> CalendarWriteOutcome {
-        guard let accountID = availability.accountID, let accountKey else {
+        guard let accountKey, let accountID = account(forKey: accountKey) else {
             return .noCalendar
         }
 
@@ -328,9 +373,11 @@ public final class CalendarService {
 
         await availability.refresh(session: session)
 
-        guard let accountID = session.calendarAccountID, let accountKey else {
-            return .noCalendarAccount
-        }
+        // FORK (FORK.md 7): every account that lists calendars, each under its
+        // own store key. Before server v0.5.0 that is one account.
+        let accountIDs = session.calendarAccountIDs
+
+        guard accountIDs.isEmpty == false else { return .noCalendarAccount }
 
         // Clamped **before** the request. A window past the horizon is refused
         // whole with `cannotCalculateOccurrences`, not answered short, so
@@ -345,105 +392,55 @@ public final class CalendarService {
         let chunk = availability.maxEventsInGet
 
         do {
-            // **One request** for the whole window: `Calendar/get`, the
-            // collapsed query answering the series a form is edited through,
-            // and the expanded query answering the occurrences a grid draws —
-            // each back-referenced into its own get. Both are needed and they
-            // travel together: an occurrence id cannot be written through, and
-            // a series cannot be placed without expanding it.
-            var builder = RequestBuilder(session: session)
-            let calendarsCall = builder.add(CalendarGet(accountID: accountID))
-            let seriesPage = add(
-                query: &builder, accountID: accountID, filter: filter,
-                position: 0, limit: chunk, expanded: false)
-            let occurrencePage = add(
-                query: &builder, accountID: accountID, filter: filter,
-                position: 0, limit: chunk, expanded: true)
+            // **One request** for the whole window, for as many accounts as
+            // the server's call limit lets travel together: `Calendar/get`,
+            // the collapsed query answering the series a form is edited
+            // through, and the expanded query answering the occurrences a grid
+            // draws — each back-referenced into its own get. Both are needed
+            // and they travel together: an occurrence id cannot be written
+            // through, and a series cannot be placed without expanding it.
+            var remaining = accountIDs[...]
 
-            let results = try await client.send(builder)
-            summary.requests += 1
+            while remaining.isEmpty == false {
+                var builder = RequestBuilder(session: session)
+                var batch: [AccountCalls] = []
 
-            let calendarResult = try results.result(of: calendarsCall)
-            var seriesList = try results.result(of: seriesPage.get).list
-            var occurrenceList = try results.result(of: occurrencePage.get).list
+                // At least one account per request, so a limit below five
+                // calls fails in the builder by name rather than looping here.
+                while let accountID = remaining.first,
+                    batch.isEmpty || builder.hasRoom(for: AccountCalls.count)
+                {
+                    remaining = remaining.dropFirst()
 
-            let seriesTotal = try results.result(of: seriesPage.query).total ?? seriesList.count
-            let occurrenceTotal =
-                try results.result(of: occurrencePage.query).total ?? occurrenceList.count
+                    let calendars = builder.add(CalendarGet(accountID: accountID))
+                    let series = add(
+                        query: &builder, accountID: accountID, filter: filter,
+                        position: 0, limit: chunk, expanded: false)
+                    let occurrences = add(
+                        query: &builder, accountID: accountID, filter: filter,
+                        position: 0, limit: chunk, expanded: true)
 
-            // Further pages of either while its reported `total` says there are
-            // more, chunked by **`maxEventsInGet`** — 100, a fifth of core's
-            // ceiling — and counted in *occurrences* on the expanded side.
-            var seriesFetched = seriesList.count
-            var occurrencesFetched = occurrenceList.count
-
-            while seriesFetched < seriesTotal || occurrencesFetched < occurrenceTotal {
-                var page = RequestBuilder(session: session)
-                var seriesCall: QueryPair?
-                var occurrenceCall: QueryPair?
-
-                if seriesFetched < seriesTotal {
-                    seriesCall = add(
-                        query: &page, accountID: accountID, filter: filter,
-                        position: seriesFetched, limit: chunk, expanded: false)
+                    batch.append(
+                        AccountCalls(
+                            accountID: accountID, calendars: calendars, series: series,
+                            occurrences: occurrences))
                 }
 
-                if occurrencesFetched < occurrenceTotal {
-                    occurrenceCall = add(
-                        query: &page, accountID: accountID, filter: filter,
-                        position: occurrencesFetched, limit: chunk, expanded: true)
-                }
-
-                let pageResults = try await client.send(page)
+                let results = try await client.send(builder)
                 summary.requests += 1
 
-                var progressed = false
-
-                if let seriesCall {
-                    let list = try pageResults.result(of: seriesCall.get).list
-                    progressed = progressed || list.isEmpty == false
-                    seriesFetched += max(
-                        try pageResults.result(of: seriesCall.query).ids.count, list.count)
-                    seriesList += list
+                for calls in batch {
+                    try await write(
+                        calls, from: results, session: session, filter: filter,
+                        window: asked, chunk: chunk, summary: &summary)
                 }
-
-                if let occurrenceCall {
-                    let list = try pageResults.result(of: occurrenceCall.get).list
-                    progressed = progressed || list.isEmpty == false
-                    occurrencesFetched += max(
-                        try pageResults.result(of: occurrenceCall.query).ids.count, list.count)
-                    occurrenceList += list
-                }
-
-                // A page that moved nothing means the server's `total`
-                // disagrees with what it will hand over — a truncated answer,
-                // or an occurrence excluded between the count and the page.
-                // Stopping is the only way this loop is guaranteed to end.
-                if progressed == false { break }
             }
 
-            // One write per refresh, in the order the reads depend on:
-            // calendars first so an occurrence can be placed against its
-            // calendar's zone, then the series a form is edited through, then
-            // the window's occurrences replaced wholesale.
-            let stored = try await store.replaceCalendars(
-                calendarResult.list, accountKey: accountKey)
-            try await store.upsertSeries(seriesList, accountKey: accountKey)
-
-            let zones = Dictionary(
-                stored.compactMap { calendar in
-                    calendar.timeZone.map { (calendar.calendarID.rawValue, $0) }
-                },
-                uniquingKeysWith: { first, _ in first })
-
-            summary.series = seriesList.count
-            summary.occurrences = try await store.replaceOccurrences(
-                occurrenceList,
-                in: asked,
-                accountKey: accountKey,
-                zone: zone(),
-                calendarZones: zones
-            )
+            // An account that held calendars and no longer does is never asked
+            // again, so its rows go here (FORK.md 7).
+            try await store.deleteCalendarData(
+                server: serverID,
+                keeping: accountIDs.map { StoreKey.account(server: serverID, account: $0) })
 
             return .refreshed(summary)
         } catch let error as JMAPError {
@@ -453,6 +450,115 @@ public final class CalendarService {
         } catch {
             return .rejected(reason: String(describing: error))
         }
+    }
+
+    /// The first-page calls of one calendar account.
+    private struct AccountCalls {
+        /// `Calendar/get`, and a query with its get twice over.
+        static let count = 5
+
+        let accountID: AccountID
+        let calendars: CallHandle<CalendarGet>
+        let series: QueryPair
+        let occurrences: QueryPair
+    }
+
+    /// Reads one account's answers, pages the rest of its window, and writes
+    /// it to the cache under that account's key.
+    private func write(
+        _ calls: AccountCalls,
+        from results: MethodResults,
+        session: Session,
+        filter: CalendarEventFilter,
+        window asked: CalendarWindow,
+        chunk: Int,
+        summary: inout CalendarRefreshSummary
+    ) async throws {
+        let accountID = calls.accountID
+        let accountKey = StoreKey.account(server: serverID, account: accountID)
+
+        let calendarResult = try results.result(of: calls.calendars)
+        var seriesList = try results.result(of: calls.series.get).list
+        var occurrenceList = try results.result(of: calls.occurrences.get).list
+
+        let seriesTotal =
+            try results.result(of: calls.series.query).total ?? seriesList.count
+        let occurrenceTotal =
+            try results.result(of: calls.occurrences.query).total ?? occurrenceList.count
+
+        // Further pages of either while its reported `total` says there are
+        // more, chunked by **`maxEventsInGet`** — 100, a fifth of core's
+        // ceiling — and counted in *occurrences* on the expanded side.
+        var seriesFetched = seriesList.count
+        var occurrencesFetched = occurrenceList.count
+
+        while seriesFetched < seriesTotal || occurrencesFetched < occurrenceTotal {
+            var page = RequestBuilder(session: session)
+            var seriesCall: QueryPair?
+            var occurrenceCall: QueryPair?
+
+            if seriesFetched < seriesTotal {
+                seriesCall = add(
+                    query: &page, accountID: accountID, filter: filter,
+                    position: seriesFetched, limit: chunk, expanded: false)
+            }
+
+            if occurrencesFetched < occurrenceTotal {
+                occurrenceCall = add(
+                    query: &page, accountID: accountID, filter: filter,
+                    position: occurrencesFetched, limit: chunk, expanded: true)
+            }
+
+            let pageResults = try await client.send(page)
+            summary.requests += 1
+
+            var progressed = false
+
+            if let seriesCall {
+                let list = try pageResults.result(of: seriesCall.get).list
+                progressed = progressed || list.isEmpty == false
+                seriesFetched += max(
+                    try pageResults.result(of: seriesCall.query).ids.count, list.count)
+                seriesList += list
+            }
+
+            if let occurrenceCall {
+                let list = try pageResults.result(of: occurrenceCall.get).list
+                progressed = progressed || list.isEmpty == false
+                occurrencesFetched += max(
+                    try pageResults.result(of: occurrenceCall.query).ids.count, list.count)
+                occurrenceList += list
+            }
+
+            // A page that moved nothing means the server's `total`
+            // disagrees with what it will hand over — a truncated answer,
+            // or an occurrence excluded between the count and the page.
+            // Stopping is the only way this loop is guaranteed to end.
+            if progressed == false { break }
+        }
+
+        // One write per refresh, in the order the reads depend on:
+        // calendars first so an occurrence can be placed against its
+        // calendar's zone, then the series a form is edited through, then
+        // the window's occurrences replaced wholesale.
+        let stored = try await store.replaceCalendars(
+            calendarResult.list, accountKey: accountKey)
+        try await store.upsertSeries(seriesList, accountKey: accountKey)
+
+        let zones = Dictionary(
+            stored.compactMap { calendar in
+                calendar.timeZone.map { (calendar.calendarID.rawValue, $0) }
+            },
+            uniquingKeysWith: { first, _ in first })
+
+        summary.series += seriesList.count
+        summary.occurrences += try await store.replaceOccurrences(
+            occurrenceList,
+            in: asked,
+            accountKey: accountKey,
+            zone: zone(),
+            calendarZones: zones
+        )
     }
 
     // MARK: - Consequences of a refresh that already happened
@@ -477,9 +583,11 @@ public final class CalendarService {
     /// index is a consequence of the cache having changed, and if it has not,
     /// there is nothing to say. It asks no server anything either way.
     public func indexForSpotlight() async {
-        guard let accountKey else { return }
+        let keys = accountKeys
 
-        await spotlight.refresh(accountKey: accountKey)
+        guard keys.isEmpty == false else { return }
+
+        await spotlight.refresh(accountKeys: keys)
     }
 
     /// One occurrence, straight out of the cache.
@@ -604,14 +712,18 @@ public final class CalendarService {
 
     /// What a series row needs to be drawn, listed and edited.
     ///
-    /// Deliberately without `recurrenceRules` and `recurrenceOverrides`: the
+    /// Deliberately without `recurrenceRule` and `recurrenceOverrides`: the
     /// cache stores *whether* a series recurs, never the rule, so that no
     /// editor can be tempted to rebuild one from a dropdown and flatten an
     /// elaborate imported rule because somebody corrected a typo. An editor
     /// that means to touch recurrence fetches the whole body first.
+    ///
+    /// FORK (FORK.md 7): in the draft's names — `calendarIds`,
+    /// `plmail.org:isRecurring`. `kind` and `source` are gone from the list
+    /// because the draft's shape does not carry them.
     static let seriesProperties = [
-        "id", "uid", "calendarId", "title", "description", "start", "duration", "timeZone",
-        "showWithoutTime", "locations", "status", "privacy", "isRecurring", "kind", "source",
+        "id", "uid", "calendarIds", "title", "description", "start", "duration", "timeZone",
+        "showWithoutTime", "locations", "status", "privacy", "plmail.org:isRecurring",
         "sequence", "created", "updated",
     ]
 }

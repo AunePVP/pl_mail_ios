@@ -11,13 +11,21 @@ struct CapabilityTests {
         #expect(Capability.mail.rawValue == "urn:ietf:params:jmap:mail")
         #expect(Capability.submission.rawValue == "urn:ietf:params:jmap:submission")
         #expect(Capability.push.rawValue == "urn:plmail:params:jmap:push")
+        // FORK (FORK.md 7): the IETF draft's URN, the only one a server from
+        // v0.5.0 answers calendars under.
+        #expect(Capability.calendars.rawValue == "urn:ietf:params:jmap:calendars")
     }
 
     @Test("plMail's own URNs are spelled the way the server spells them")
     func vendorURNs() {
         #expect(Capability.apns.rawValue == "urn:plmail:params:jmap:apns")
-        #expect(Capability.calendars.rawValue == "urn:plmail:params:jmap:calendars")
         #expect(Capability.appearance.rawValue == "urn:plmail:params:jmap:appearance")
+        // FORK (FORK.md 7): calendars left the vendor namespace. Naming the
+        // old URN in `using` refuses the whole request with
+        // `unknownCapability`, so no case may spell it.
+        #expect(
+            Capability.allCases.contains { $0.rawValue == "urn:plmail:params:jmap:calendars" }
+                == false)
     }
 
     /// The server advertises `push` and `apns` in its Session but has neither

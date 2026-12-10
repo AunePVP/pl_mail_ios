@@ -193,7 +193,7 @@ public struct CalendarEventQuery: JMAPMethod {
 ///
 /// An occurrence id answers the series with its stored override merged in, plus
 /// ``CalendarEvent/seriesID``, ``CalendarEvent/recurrenceID`` and the
-/// occurrence's own `start`/`duration`; `recurrenceRules` and
+/// occurrence's own `start`/`duration`; `recurrenceRule` and
 /// `recurrenceOverrides` come back null.
 public struct CalendarEventGet: JMAPMethod {
     public static let name = "CalendarEvent/get"
@@ -266,10 +266,13 @@ extension CalendarEventGet {
     /// fields a detail screen draws from the series would move that text once
     /// per occurrence over a domestic uplink.
     ///
-    /// `seriesId` earns its place twice over: it is the row an occurrence hangs
-    /// off, and the only id `CalendarEvent/set` will accept back.
+    /// `baseEventId` earns its place twice over: it is the row an occurrence
+    /// hangs off, and the only id `CalendarEvent/set` will accept back.
+    ///
+    /// FORK (FORK.md 7): asked for in the draft's names, which is how they are
+    /// answered — `baseEventId` was `seriesId`.
     public static let occurrenceProperties = [
-        "id", "seriesId", "recurrenceId", "title", "start", "duration", "timeZone",
+        "id", "baseEventId", "recurrenceId", "title", "start", "duration", "timeZone",
         "showWithoutTime", "status",
     ]
 }

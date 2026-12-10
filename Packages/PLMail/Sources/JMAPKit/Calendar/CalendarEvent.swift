@@ -1,12 +1,18 @@
 import Foundation
 
-/// One event, as JSCalendar (RFC 8984) plus plMail's envelope — a **series**,
-/// or **one occurrence of one**.
+/// One event, as JSCalendar (RFC 8984) in the shape of the IETF draft for JMAP
+/// Calendars — a **series**, or **one occurrence of one**.
+///
+/// FORK (FORK.md 7): the draft's wire names, which are all the server answers
+/// in since v0.5.0 — `calendarIds` (a map naming one calendar), one
+/// `recurrenceRule`, `baseEventId` for the series of an occurrence, and
+/// `plmail.org:isRecurring`. It was plMail's own shape (`calendarId`,
+/// `recurrenceRules`, `seriesId`, `isRecurring`) under the vendor URN.
 ///
 /// Which of the two it is, is ``seriesID``. Present means this object came back
 /// for an occurrence id, and then ``start``, ``duration`` and ``status`` are
 /// that occurrence's own with its override already merged in, while
-/// ``recurrenceRules`` and ``recurrenceOverrides`` are nulled by the server
+/// ``recurrenceRule`` and ``recurrenceOverrides`` are nulled by the server
 /// because the draft says they MUST be. Absent means the series — and a one-off
 /// event is always the series, since its single occurrence *is* the event.
 ///
@@ -33,6 +39,11 @@ public struct CalendarEvent: Hashable, Sendable, Decodable {
     /// create.
     public var uid: String?
 
+    /// The one calendar this event is filed in.
+    ///
+    /// On the wire a `calendarIds` map, `{"3": true}`, because the draft lets
+    /// an event be in several. plMail files an event in exactly one and says
+    /// so (`maxCalendarsPerEvent: 1`), so the map is read down to its one id.
     public var calendarID: CalendarID?
     public var title: String?
 
@@ -77,9 +88,9 @@ public struct CalendarEvent: Hashable, Sendable, Decodable {
     /// `name` — plMail stores a place as a **label**, not as coordinates.
     public var locations: [String: EventLocation]?
 
-    /// At most one rule; the server refuses a second with `invalidProperties`.
-    /// Null on an occurrence.
-    public var recurrenceRules: [RecurrenceRule]?
+    /// The one rule, as the draft has it — not RFC 8984's `recurrenceRules`
+    /// list. Null on an occurrence.
+    public var recurrenceRule: RecurrenceRule?
 
     /// Per-occurrence patches, keyed by the occurrence's **original** start.
     ///
@@ -102,12 +113,15 @@ public struct CalendarEvent: Hashable, Sendable, Decodable {
     public var updated: UTCDate?
 
     /// Derived server-side, and **not** the same claim as
-    /// `recurrenceRules?.isEmpty == false`.
+    /// `recurrenceRule != nil`.
     ///
     /// A rule the server could not convert is stored verbatim and expands to a
     /// single occurrence, so an event can carry a rule and still not recur.
     /// Read this; do not infer it. The two disagree exactly on the imported
     /// events a user is most likely to notice.
+    ///
+    /// On the wire `plmail.org:isRecurring`: the draft has no word for it, so
+    /// it travels under a vendor name (RFC 8984 §3.3).
     public var isRecurring: Bool?
 
     /// plMail's extension: what this was extracted *from*.
@@ -115,12 +129,18 @@ public struct CalendarEvent: Hashable, Sendable, Decodable {
     /// **Null means a person made it** — that null-versus-set test is the
     /// server's own `isExtracted()`, which is why this is a double optional in
     /// spirit and why ``isExtracted`` reads it rather than each call site.
+    ///
+    /// FORK (FORK.md 7): **not published in the draft's shape**, like
+    /// ``source`` and ``recurrenceIDTimeZone``, so all three are nil from a
+    /// server that answers the IETF URN. Kept so that nothing above this type
+    /// changes, and for the day the server publishes them again.
     public var kind: ExtractionKind?
 
-    /// plMail's extension: where the event came from.
+    /// plMail's extension: where the event came from. Nil today, as ``kind``.
     public var source: EventSource?
 
-    /// plMail's extension, present **exactly when** ``id`` names an occurrence.
+    /// Present **exactly when** ``id`` names an occurrence — the draft's
+    /// `baseEventId`.
     ///
     /// The only sanctioned route from an occurrence back to something writable,
     /// and the only sanctioned way to learn which series an occurrence belongs
@@ -139,18 +159,75 @@ public struct CalendarEvent: Hashable, Sendable, Decodable {
     public var recurrenceID: LocalDateTime?
 
     /// The zone ``recurrenceID`` is read in — **UTC for a floating series**,
-    /// which is not the event's own zone and not the device's.
+    /// which is not the event's own zone and not the device's. Nil today, as
+    /// ``kind``.
     public var recurrenceIDTimeZone: String?
 
     private enum CodingKeys: String, CodingKey {
         case type = "@type"
-        case calendarID = "calendarId"
-        case seriesID = "seriesId"
+        case calendarIDs = "calendarIds"
+        case seriesID = "baseEventId"
         case recurrenceID = "recurrenceId"
         case recurrenceIDTimeZone = "recurrenceIdTimeZone"
+        case isRecurring = "plmail.org:isRecurring"
         case id, uid, title, description, start, duration, timeZone, showWithoutTime
-        case status, privacy, locations, recurrenceRules, recurrenceOverrides
-        case sequence, created, updated, isRecurring, kind, source
+        case status, privacy, locations, recurrenceRule, recurrenceOverrides
+        case sequence, created, updated, kind, source
+    }
+
+    /// Written out by hand for one property: `calendarIds` is a map on the
+    /// wire and one id here, and the synthesised decoder cannot read one as
+    /// the other. Everything else is what it would have synthesised.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+
+        id = try container.decode(CalendarEventID.self, forKey: .id)
+        type = try container.decodeIfPresent(String.self, forKey: .type)
+        uid = try container.decodeIfPresent(String.self, forKey: .uid)
+        calendarID = Self.soleCalendarID(in: container)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        start = try container.decodeIfPresent(LocalDateTime.self, forKey: .start)
+        duration = try container.decodeIfPresent(String.self, forKey: .duration)
+        timeZone = try container.decodeIfPresent(String.self, forKey: .timeZone)
+        showWithoutTime = try container.decodeIfPresent(Bool.self, forKey: .showWithoutTime)
+        status = try container.decodeIfPresent(EventStatus.self, forKey: .status)
+        privacy = try container.decodeIfPresent(EventPrivacy.self, forKey: .privacy)
+        locations = try container.decodeIfPresent(
+            [String: EventLocation].self, forKey: .locations)
+        recurrenceRule = try container.decodeIfPresent(
+            RecurrenceRule.self, forKey: .recurrenceRule)
+        recurrenceOverrides = try container.decodeIfPresent(
+            [LocalDateTime: JSONValue].self, forKey: .recurrenceOverrides)
+        sequence = try container.decodeIfPresent(Int.self, forKey: .sequence)
+        created = try container.decodeIfPresent(UTCDate.self, forKey: .created)
+        updated = try container.decodeIfPresent(UTCDate.self, forKey: .updated)
+        isRecurring = try container.decodeIfPresent(Bool.self, forKey: .isRecurring)
+        kind = try container.decodeIfPresent(ExtractionKind.self, forKey: .kind)
+        source = try container.decodeIfPresent(EventSource.self, forKey: .source)
+        seriesID = try container.decodeIfPresent(CalendarEventID.self, forKey: .seriesID)
+        recurrenceID = try container.decodeIfPresent(LocalDateTime.self, forKey: .recurrenceID)
+        recurrenceIDTimeZone = try container.decodeIfPresent(
+            String.self, forKey: .recurrenceIDTimeZone)
+    }
+
+    /// The one calendar a `calendarIds` map names, or nil.
+    ///
+    /// Read without throwing, deliberately. The server writes an event that
+    /// has no calendar as an empty PHP array, which is `[]` on the wire and
+    /// not `{}`; a strict decode of that one event would fail the whole
+    /// `CalendarEvent/get` it arrived in and blank the month. Sorted before
+    /// the first is taken so that a map naming two — which plMail never sends
+    /// — still reads the same way twice.
+    private static func soleCalendarID(
+        in container: KeyedDecodingContainer<CodingKeys>
+    ) -> CalendarID? {
+        guard
+            let map = try? container.decodeIfPresent(
+                [CalendarID: Bool].self, forKey: .calendarIDs)
+        else { return nil }
+
+        return map.filter(\.value).keys.sorted().first
     }
 }
 

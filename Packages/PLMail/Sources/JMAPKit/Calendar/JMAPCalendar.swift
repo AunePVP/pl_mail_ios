@@ -2,8 +2,8 @@ import Foundation
 
 // MARK: - Id spaces
 
-/// The id space of a `calendar` row. What `inCalendar`, `CalendarEvent.calendarId`
-/// and `CalendarEvent/set`'s `calendarId` all consume — one space, no translation.
+/// The id space of a `calendar` row. What `inCalendar` and the keys of
+/// `CalendarEvent.calendarIds` all consume — one space, no translation.
 public enum CalendarNamespace: IdentifierNamespace {}
 
 /// The id space of a `calendar_event` row **and** of the synthetic occurrence
@@ -29,8 +29,8 @@ public typealias CalendarEventID = Identifier<CalendarEventNamespace>
 
 // MARK: - Calendar
 
-/// One calendar, from plMail's vendor `urn:plmail:params:jmap:calendars`
-/// surface.
+/// One calendar, as `Calendar/get` publishes it under
+/// `urn:ietf:params:jmap:calendars` (FORK.md 7).
 ///
 /// Named with the `JMAP` prefix because `Calendar` is `Foundation.Calendar`
 /// everywhere else in this package, and a public type of that name in JMAPKit
@@ -91,6 +91,10 @@ public struct JMAPCalendar: Hashable, Sendable, Decodable {
     public var isSynced: Bool?
 
     /// The only thing that decides whether this calendar is writable.
+    ///
+    /// The server publishes the draft's rights (`mayWriteAll`, `mayWriteOwn`,
+    /// …) beside plMail's own here; plMail's are the ones read, and they are
+    /// one gate server-side.
     public var myRights: CalendarRights?
 
     private enum CodingKeys: String, CodingKey {

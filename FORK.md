@@ -10,7 +10,8 @@ git grep -n "FORK (FORK.md"
 
 Neue Dateien nur dieses Forks: `CLAUDE.md`, `FORK.md`, `.github/workflows/fork-build.yml`,
 `Packages/PLMail/Sources/PLMailUI/Reader/MessageBodyView+FitWidth.swift`,
-`Packages/PLMail/Sources/JMAPKit/Methods/ForkMethods.swift` und alles unter
+`Packages/PLMail/Sources/JMAPKit/Methods/ForkMethods.swift`,
+`Packages/PLMail/Tests/PLMailCoreTests/ForkCalendarAccountsTests.swift` und alles unter
 `Packages/PLMail/Sources/PLMailUI/Fork/`.
 
 ## Abweichungen
@@ -89,6 +90,47 @@ Volltextsuche.
 
 `fork-build.yml`: der Simulator-Build bei PRs läuft in Release, weil Release Warnungen als Fehler
 behandelt und sonst erst der `.ipa`-Bau nach dem Merge scheitern würde.
+
+### 7. Kalender über die IETF-Kennung, aus jedem Konto
+
+Der Server bietet Kalender seit v0.5.0 nur noch unter `urn:ietf:params:jmap:calendars` an, in der
+Form des IETF-Entwurfs; die Kennung `urn:plmail:params:jmap:calendars`, mit der das Original der App
+fragt, gibt es dort nicht mehr (pl_mail#879), eine Anfrage damit wird ganz abgelehnt. Außerdem hängt
+jeder Kalender jetzt an dem Konto, zu dem er gehört (pl_mail#923): an einem Mail-Konto, an einem
+eigenen Konto je CalDAV-Verbindung (`c<id>`) oder am Konto `local` („plMail“). Vorher hingen alle am
+ersten Mail-Konto. Server-PR dazu: AunePVP/pl_mail#39.
+
+Was der Fork deshalb ändert:
+
+- **Kennung und Form** (`JMAPKit`: `Capability.swift`, `Session.swift`, `Calendar/CalendarEvent.swift`,
+  `Methods/CalendarEventSet.swift`, `Methods/CalendarMethods.swift`): `calendarIds` (Karte mit genau
+  einem Kalender) statt `calendarId`, ein `recurrenceRule` statt der Liste `recurrenceRules`,
+  `baseEventId` statt `seriesId`, `plmail.org:isRecurring` statt `isRecurring`, beim Lesen wie beim
+  Schreiben. Die alte Form wird nicht mehr gelesen.
+- **Alle Kalender-Konten** (`PLMailCore/Calendar`: `CalendarService.swift`, `CalendarStore.swift`,
+  `CalendarAvailability.swift`, `CalendarSpotlightIndex.swift`): gelesen wird jedes Konto, das
+  Kalender anbietet (`Session.calendarAccountIDs`), möglichst in einer Anfrage; jede Zeile im Cache
+  steht unter dem Konto, das sie geliefert hat. Ein neuer Termin geht an das Konto seines Kalenders,
+  Ändern und Löschen an das Konto, in dem der Termin liegt. Zeilen, für die ein Konto nicht mehr
+  zuständig ist (der Cache eines Geräts, das zuletzt einen Server vor v0.5.0 gesehen hat), werden beim
+  nächsten Abruf entfernt.
+- **Konten ohne Postfach sind keine Mail-Konten** (`Session.orderedAccounts`): `local` und die Konten
+  der Verbindungen stehen seit v0.5.0 in der Session, haben aber kein Postfach. Ohne den Filter
+  erschiene „plMail“ als Mail-Konto, dessen Abgleich jedes Mal mit `accountNotFound` scheitert.
+
+Folgen, die bleiben: Die Entwurfsform kennt `kind`, `source` und `recurrenceIdTimeZone` nicht, der
+Server liefert sie nicht mehr. Der Hinweis „Demnächst“ über dem angedockten Kalender (Termine aus
+Buchungsmails) erscheint deshalb nicht mehr, bis der Server `kind` wieder veröffentlicht. Die
+Testdaten unter `Tests/JMAPKitTests/Fixtures/` sind nach `IetfCalendarShape` des Servers umgeformt,
+nicht neu aufgezeichnet.
+
+Ein Server vor v0.5.0 (ab dem Stand, der die IETF-Kennung neben der alten anbot, bei uns v0.4.1)
+beantwortet dieselben Anfragen in derselben Form aus einem Konto; die App läuft also mit beiden.
+
+**Grund:** Ohne die Umstellung hat die App nach dem Server-Update keinen Kalender mehr.
+**Kandidat fürs Original:** nein, das Original stellt selbst um („the iOS app follows later“ im
+Changelog des Servers). Sobald es das getan hat: beim Update dessen Stand nehmen, die Fork-Stellen
+dieser Abweichung entfernen und sie hier austragen.
 
 ## Update vom Original
 

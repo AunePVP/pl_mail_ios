@@ -15,6 +15,12 @@ public struct Session: Hashable, Sendable, Decodable {
     /// three accounts under one login. There is no server-side cross-account
     /// query, so a unified inbox is a client-side merge of one query per
     /// account, ordered by `receivedAt`.
+    ///
+    /// FORK (FORK.md 7): since server v0.5.0 (pl_mail#923) this also lists
+    /// accounts that hold **no mail**: `local` for plMail's own calendars,
+    /// task lists and address book, and `c<id>` for each CalDAV or CardDAV
+    /// connection. Which is which is in `accountCapabilities` — see
+    /// ``orderedAccounts`` and ``calendarAccountIDs``.
     public var accounts: [AccountID: SessionAccount]
 
     public var primaryAccounts: [String: AccountID]
@@ -39,17 +45,32 @@ public struct Session: Hashable, Sendable, Decodable {
         primaryAccounts[Capability.mail.rawValue]
     }
 
-    /// The one account that answers calendar methods, or nil on an instance
-    /// without the extension.
+    /// The account a new event goes to when nobody chose a calendar, or nil on
+    /// an instance without calendars.
     ///
     /// Read from `primaryAccounts` first because that is what the server
-    /// nominates, then fall back to the single account advertising the
+    /// nominates, then fall back to the first account advertising the
     /// capability. Nil is a supported state, not a failure.
+    ///
+    /// FORK (FORK.md 7): no longer *the* calendar account. Reading goes through
+    /// ``calendarAccountIDs``.
     public var calendarAccountID: AccountID? {
         if let nominated = primaryAccounts[Capability.calendars.rawValue] {
             return nominated
         }
-        return accounts.first { $0.value.accountCapabilities.calendars != nil }?.key
+        return calendarAccountIDs.first
+    }
+
+    /// Every account that answers calendar methods, in a stable order.
+    ///
+    /// FORK (FORK.md 7): since server v0.5.0 (pl_mail#923) each calendar is
+    /// published under the account it belongs to — a mail account, a
+    /// connection's own account (`c<id>`) or `local` — and a method answers
+    /// for the account it was asked in alone. A client reads every account
+    /// that lists the capability and finds each calendar once. A server
+    /// before that lists it on one account, and this is that account.
+    public var calendarAccountIDs: [AccountID] {
+        accounts.filter { $0.value.accountCapabilities.calendars != nil }.keys.sorted()
     }
 
     /// What one account will accept for a scheduled send.
@@ -65,9 +86,17 @@ public struct Session: Hashable, Sendable, Decodable {
         accounts[accountID]?.accountCapabilities.submission
     }
 
-    /// Accounts in a stable order, since the wire form is a dictionary.
+    /// The **mail** accounts in a stable order, since the wire form is a
+    /// dictionary.
+    ///
+    /// FORK (FORK.md 7): only accounts that list the mail capability. Since
+    /// server v0.5.0 the Session also lists `local` and one account per
+    /// connection, which hold calendars, task lists or address books and no
+    /// mailbox; every mail method answers `accountNotFound` for them. Every
+    /// mail account lists the capability, on every server version.
     public var orderedAccounts: [(id: AccountID, account: SessionAccount)] {
         accounts
+            .filter { $0.value.accountCapabilities.mail != nil }
             .map { (id: $0.key, account: $0.value) }
             .sorted {
                 $0.account.name.localizedStandardCompare($1.account.name) == .orderedAscending
@@ -85,11 +114,9 @@ extension Session {
         /// normal case today and must stay unremarkable — a self-hosted
         /// server has no Apple developer account of its own.
         public var apns: APNsCapabilities?
-        /// Present only on a server carrying the calendar extension. Absent is
-        /// an ordinary, supported instance — not an error, and nothing may
-        /// treat it as one. The session-level object is empty; the limits live
-        /// per account, because calendars are user-scoped while JMAP accounts
-        /// are per connected mailbox.
+        /// Present only on a server carrying calendars. Absent is an ordinary,
+        /// supported instance — not an error, and nothing may treat it as one.
+        /// The session-level object is empty; the limits live per account.
         public var calendars: CalendarsCapabilities?
         /// Present only on a server carrying the appearance extension. Absent
         /// is an ordinary, supported instance — the client keeps its local
@@ -101,7 +128,8 @@ extension Session {
             case core = "urn:ietf:params:jmap:core"
             case push = "urn:plmail:params:jmap:push"
             case apns = "urn:plmail:params:jmap:apns"
-            case calendars = "urn:plmail:params:jmap:calendars"
+            // FORK (FORK.md 7): the IETF draft's URN; see ``Capability/calendars``.
+            case calendars = "urn:ietf:params:jmap:calendars"
             case appearance = "urn:plmail:params:jmap:appearance"
         }
     }
@@ -298,15 +326,17 @@ public struct SessionAccount: Hashable, Sendable, Decodable {
         /// submission object at all, and a client that refuses to decode a
         /// Session without one stops logging in against it.
         public var submission: SubmissionAccountCapabilities?
-        /// Carried by **one** account at most. Calendars are user-scoped in
-        /// plMail while JMAP accounts are per connected mailbox, so every other
-        /// account answers `accountNotSupportedByMethod`.
+        /// Carried by every account that holds a calendar, and by no other.
+        ///
+        /// FORK (FORK.md 7): one account at most before server v0.5.0, where
+        /// all calendars hung off the first mail account.
         public var calendars: CalendarAccountCapabilities?
 
         private enum CodingKeys: String, CodingKey {
             case mail = "urn:ietf:params:jmap:mail"
             case submission = "urn:ietf:params:jmap:submission"
-            case calendars = "urn:plmail:params:jmap:calendars"
+            // FORK (FORK.md 7): the IETF draft's URN; see ``Capability/calendars``.
+            case calendars = "urn:ietf:params:jmap:calendars"
         }
     }
 
@@ -380,6 +410,10 @@ public struct SessionAccount: Hashable, Sendable, Decodable {
         /// The cap on `CalendarEvent/get`, which is **not** core's
         /// `maxObjectsInGet`. Asking for more is refused outright, so a pager
         /// that reads the wrong ceiling fails on the first full page.
+        ///
+        /// FORK (FORK.md 7): not published under the IETF URN, where the cap
+        /// is core's 500; absent, a pager keeps to
+        /// ``CalendarEventGet/maxEventsInGet``, which every server accepts.
         public var maxEventsInGet: Int?
         public var maxEventsInSet: Int?
         /// False on every account today. Creating a calendar is not exposed.

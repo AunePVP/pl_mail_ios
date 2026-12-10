@@ -21,8 +21,15 @@
                             "mayAddItems": true,
                             "mayUpdateAll": true,
                             "mayRemoveItems": true,
-                            "mayDelete": false
-                        }
+                            "mayDelete": false,
+                            "mayReadFreeBusy": true,
+                            "mayWriteAll": true,
+                            "mayWriteOwn": true,
+                            "mayUpdatePrivate": true,
+                            "mayRSVP": false,
+                            "mayShare": false
+                        },
+                        "isSubscribed": true
                     },
                     {
                         "id": "10543",
@@ -39,8 +46,15 @@
                             "mayAddItems": true,
                             "mayUpdateAll": true,
                             "mayRemoveItems": true,
-                            "mayDelete": false
-                        }
+                            "mayDelete": false,
+                            "mayReadFreeBusy": true,
+                            "mayWriteAll": true,
+                            "mayWriteOwn": true,
+                            "mayUpdatePrivate": true,
+                            "mayRSVP": false,
+                            "mayShare": false
+                        },
+                        "isSubscribed": true
                     },
                     {
                         "id": "10544",
@@ -57,8 +71,15 @@
                             "mayAddItems": true,
                             "mayUpdateAll": true,
                             "mayRemoveItems": true,
-                            "mayDelete": false
-                        }
+                            "mayDelete": false,
+                            "mayReadFreeBusy": true,
+                            "mayWriteAll": true,
+                            "mayWriteOwn": true,
+                            "mayUpdatePrivate": true,
+                            "mayRSVP": false,
+                            "mayShare": false
+                        },
+                        "isSubscribed": true
                     }
                 ],
                 "notFound": []

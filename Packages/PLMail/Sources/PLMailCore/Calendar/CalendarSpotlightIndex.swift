@@ -20,7 +20,7 @@ import OSLog
 /// meeting left in Spotlight is a person turning up to it; an entry left behind
 /// after sign-out leaks the previous account's calendar to whoever holds the
 /// device next. Both are handled — the first by the reconciliation pass in
-/// ``refresh(accountKey:)``, the second by ``removeEverything()``.
+/// ``refresh(accountKeys:)``, the second by ``removeEverything()``.
 ///
 /// Its planners are deliberately `static` and pure so a test target can pick
 /// them up without CoreSpotlight, a store or a device.
@@ -74,11 +74,15 @@ public actor CalendarSpotlightIndex {
     /// Safe after any refresh and harmless when nothing changed. **Never call
     /// it on a timer**: it is a consequence of a window having been re-queried,
     /// not a way of finding out whether it should be.
-    public func refresh(accountKey: String) async {
+    ///
+    /// FORK (FORK.md 7): every calendar account's rows in one pass. The
+    /// reconciliation removes whatever the rows it is given do not hold, so a
+    /// pass over one account alone would take the others' events out.
+    public func refresh(accountKeys: [String]) async {
         let rows: [CalendarOccurrenceSnapshot]
 
         do {
-            rows = try await store.allOccurrences(accountKey: accountKey)
+            rows = try await store.allOccurrences(accountKeys: accountKeys)
         } catch {
             Self.logger.error("Could not read events to index: \(error, privacy: .public)")
 

@@ -137,9 +137,28 @@ public struct CreatedCalendarEvent: Hashable, Sendable, Decodable {
     public var isRecurring: Bool?
     public var sequence: Int?
 
+    // FORK (FORK.md 7): the draft's names, as on ``CalendarEvent``.
     private enum CodingKeys: String, CodingKey {
-        case calendarID = "calendarId"
-        case id, uid, isRecurring, sequence
+        case calendarIDs = "calendarIds"
+        case isRecurring = "plmail.org:isRecurring"
+        case id, uid, sequence
+    }
+
+    /// By hand for `calendarIds`, a map on the wire and one id here.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+
+        id = try container.decode(CalendarEventID.self, forKey: .id)
+        uid = try container.decodeIfPresent(String.self, forKey: .uid)
+        isRecurring = try container.decodeIfPresent(Bool.self, forKey: .isRecurring)
+        sequence = try container.decodeIfPresent(Int.self, forKey: .sequence)
+
+        // Read without throwing, as on ``CalendarEvent``: the id is what a
+        // caller needs from a create, and a calendar spelled unexpectedly
+        // must not turn a save that happened into one reported as failed.
+        let calendars = try? container.decodeIfPresent(
+            [CalendarID: Bool].self, forKey: .calendarIDs)
+        calendarID = calendars?.filter(\.value).keys.sorted().first
     }
 }
 
@@ -152,7 +171,7 @@ public struct CreatedCalendarEvent: Hashable, Sendable, Decodable {
 /// field; `notFound` means the event or its calendar is gone; `invalidPatch`
 /// means a JSON-pointer path was sent where a whole property belongs; and an
 /// occurrence id in `update`/`destroy` is ``MethodErrorType/invalidArguments``
-/// pointing at `seriesId` — **not** `notFound`, because this server minted the
+/// pointing at `baseEventId` — **not** `notFound`, because this server minted the
 /// id and a client told "no such event" would go looking for a bug in its own
 /// id handling.
 public struct CalendarSetError: Hashable, Sendable, Decodable {
@@ -198,6 +217,11 @@ public struct NewCalendarEvent: Hashable, Sendable, Encodable {
     /// Required, and numeric server-side. Missing or non-numeric is
     /// `invalidProperties`; somebody else's calendar is `notFound`, never
     /// `forbidden`, which would confirm the id exists.
+    ///
+    /// FORK (FORK.md 7): sent as the draft's `calendarIds` map naming this one
+    /// calendar. The create has to be addressed to **the account this
+    /// calendar is in** — a calendar of another account is
+    /// `invalidProperties`.
     public var calendarID: CalendarID
 
     /// Required and **non-empty** — the server's `string()` refuses `""` with
@@ -234,7 +258,7 @@ public struct NewCalendarEvent: Hashable, Sendable, Encodable {
     /// is `invalidProperties` listing the legal ones.
     public var status: EventStatus
 
-    /// At most one; a second is `invalidProperties`.
+    /// One rule, sent as the draft's `recurrenceRule`.
     public var recurrenceRule: RecurrenceRule?
 
     /// Keyed by each occurrence's **original** start.
@@ -284,7 +308,7 @@ public struct NewCalendarEvent: Hashable, Sendable, Encodable {
         var container = encoder.container(keyedBy: JMAPCodingKey.self)
 
         try container.encode("Event", forKey: JMAPCodingKey("@type"))
-        try container.encode(calendarID, forKey: JMAPCodingKey("calendarId"))
+        try container.encode([calendarID: true], forKey: JMAPCodingKey("calendarIds"))
         try container.encodeIfPresent(uid, forKey: JMAPCodingKey("uid"))
         try container.encode(title, forKey: JMAPCodingKey("title"))
         try container.encodeIfPresent(eventDescription, forKey: JMAPCodingKey("description"))
@@ -309,7 +333,7 @@ public struct NewCalendarEvent: Hashable, Sendable, Encodable {
         try container.encode(status, forKey: JMAPCodingKey("status"))
 
         if let recurrenceRule {
-            try container.encode([recurrenceRule], forKey: JMAPCodingKey("recurrenceRules"))
+            try container.encode(recurrenceRule, forKey: JMAPCodingKey("recurrenceRule"))
         }
 
         if let recurrenceOverrides, recurrenceOverrides.isEmpty == false {
@@ -394,19 +418,17 @@ public struct CalendarEventPatch: Hashable, Sendable, Encodable {
         fields["status"] = .string(value.rawValue)
     }
 
-    /// Moving an event between calendars is a plain property change.
+    /// Moving an event between calendars is a plain property change — the
+    /// draft's `calendarIds` map, naming the one calendar (FORK.md 7). The
+    /// calendar may be in another account; the update is still addressed to
+    /// the account the event is in **now**.
     public mutating func setCalendarID(_ value: CalendarID) {
-        fields["calendarId"] = .string(value.rawValue)
+        fields["calendarIds"] = .object([value.rawValue: .bool(true)])
     }
 
-    /// Nil stops the event recurring.
+    /// Nil stops the event recurring. The draft's single `recurrenceRule`.
     public mutating func setRecurrenceRule(_ value: RecurrenceRule?) {
-        guard let value else {
-            fields["recurrenceRules"] = .null
-            return
-        }
-
-        fields["recurrenceRules"] = .array([value.jsonValue])
+        fields["recurrenceRule"] = value?.jsonValue ?? .null
     }
 
     /// **Replaces the whole map.** Send every override the series should keep;
